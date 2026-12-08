@@ -245,10 +245,10 @@ class ContextManager:
             if nested_text:
                 return nested_text, False
 
+        if block_type in {"image", "image_url", "input_image"}:
+            return "[图片]", True
+
         if block_type in {
-            "image",
-            "image_url",
-            "input_image",
             "audio",
             "input_audio",
             "file",
@@ -274,6 +274,11 @@ class ContextManager:
             return str(content)
 
         if isinstance(content, dict):
+            processed = content.get("processed_text")
+            if isinstance(processed, str) and processed:
+                return processed
+            if isinstance(content.get("message"), list):
+                return ContextManager._content_to_safe_text(content["message"])
             if "role" in content and "content" in content:
                 return ContextManager._content_to_safe_text(content.get("content"))
             text, has_non_text = ContextManager._content_block_to_text(content)
@@ -931,7 +936,8 @@ class ContextManager:
             msg.sender = MessageMember(user_id=sender_id, nickname=sender_name)
             msg.self_id = bot_id
             msg.session_id = chat_id
-            msg.message_id = f"official_{history_item.id}" if history_item.id else ""
+            source_id = content.get("message_id") if isinstance(content, dict) else None
+            msg.message_id = str(source_id) if source_id else (f"official_{history_item.id}" if history_item.id else "")
 
             return msg
 
@@ -939,6 +945,31 @@ class ContextManager:
             if DEBUG_MODE:
                 logger.warning(f"转换官方历史记录失败: {e}")
             return None
+
+    @staticmethod
+    def _convert_official_history(items, platform_name, is_private, chat_id, bot_id):
+        """Keep the processed version when the same platform event is stored twice."""
+        history = []
+        positions = {}
+        for item in items:
+            msg = ContextManager._official_history_to_message(
+                item, platform_name, is_private, chat_id, bot_id
+            )
+            if not msg or not msg.message_str:
+                continue
+            content = item.content
+            source_id = content.get("message_id") if isinstance(content, dict) else None
+            source_id = str(source_id) if source_id else None
+            if source_id and source_id in positions:
+                index = positions[source_id]
+                if content.get("processed_text"):
+                    msg.timestamp = history[index].timestamp
+                    history[index] = msg
+                continue
+            if source_id:
+                positions[source_id] = len(history)
+            history.append(msg)
+        return history
 
     @staticmethod
     async def get_history_messages_with_fallback(
@@ -1023,17 +1054,9 @@ class ContextManager:
                     )
 
                     if official_history and len(official_history) > 0:
-                        # 转换官方格式为 AstrBotMessage
-                        for item in official_history:
-                            msg = ContextManager._official_history_to_message(
-                                history_item=item,
-                                platform_name=platform_name,
-                                is_private=is_private,
-                                chat_id=chat_id,
-                                bot_id=bot_id,
-                            )
-                            if msg and msg.message_str:  # 只添加有内容的消息
-                                history.append(msg)
+                        history = ContextManager._convert_official_history(
+                            official_history, platform_name, is_private, chat_id, bot_id
+                        )
 
                         # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
                         cutoff_ts = ContextManager.get_history_cutoff(chat_id)
@@ -1251,16 +1274,9 @@ class ContextManager:
                     )
 
                     if official_history and len(official_history) > 0:
-                        for item in official_history:
-                            msg = ContextManager._official_history_to_message(
-                                history_item=item,
-                                platform_name=platform_name,
-                                is_private=is_private,
-                                chat_id=chat_id,
-                                bot_id=bot_id,
-                            )
-                            if msg and msg.message_str:
-                                history.append(msg)
+                        history = ContextManager._convert_official_history(
+                            official_history, platform_name, is_private, chat_id, bot_id
+                        )
 
                         # 🔧 修复：按历史截止时间戳过滤，丢弃插件重置之前的旧消息
                         cutoff_ts = ContextManager.get_history_cutoff(chat_id)
@@ -1980,7 +1996,12 @@ class ContextManager:
                     await context.message_history_manager.insert(
                         platform_id=event.get_platform_id(),
                         user_id=chat_id,
-                        content=message_chain_dict,
+                        content={
+                            "type": "user",
+                            "message": message_chain_dict,
+                            "message_id": str(getattr(event.message_obj, "message_id", "") or ""),
+                            "processed_text": cleaned_message,
+                        },
                         sender_id=event.get_sender_id(),
                         sender_name=event.get_sender_name() or "未知用户",
                     )

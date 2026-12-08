@@ -506,6 +506,71 @@ def test_platform_caption_never_uses_another_event(plugin):
     assert result == (False, None)
 
 
+def test_group_history_keeps_the_processed_image_description(plugin, monkeypatch):
+    api_all = sys.modules["astrbot.api.all"]
+    monkeypatch.setattr(api_all, "AstrBotMessage", type("AstrBotMessage", (), {}), raising=False)
+    monkeypatch.setattr(
+        api_all, "MessageMember",
+        lambda user_id, nickname: types.SimpleNamespace(user_id=user_id, nickname=nickname),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        api_all, "MessageType",
+        types.SimpleNamespace(GROUP_MESSAGE="group", FRIEND_MESSAGE="private"),
+        raising=False,
+    )
+    monkeypatch.setitem(
+        sys.modules, f"{PACKAGE_NAME}.utils._session_guard",
+        _module(f"{PACKAGE_NAME}.utils._session_guard", guard_session=lambda *_a, **_k: None),
+    )
+    monkeypatch.setitem(
+        sys.modules, f"{PACKAGE_NAME}.utils.message_processor",
+        _module(f"{PACKAGE_NAME}.utils.message_processor", MessageProcessor=object),
+    )
+    module = _load(
+        monkeypatch, f"{PACKAGE_NAME}.utils.context_manager", "utils/context_manager.py",
+        REPO_ROOT / "utils" / "context_manager.py",
+    )
+    manager = module.ContextManager
+    raw = {"type": "user", "message_id": "same-event", "message": [
+        {"type": "plain", "text": "看看"}, {"type": "image", "url": "/tmp/image.jpg"},
+    ]}
+    processed = {**raw, "processed_text": "看看 [图片内容: 一只猫]"}
+    assert manager._content_to_safe_text(raw) == "看看[图片]"
+    assert manager._content_to_safe_text(processed) == "看看 [图片内容: 一只猫]"
+    items = [
+        types.SimpleNamespace(id=1, content=raw, created_at=None, sender_id="1", sender_name="A"),
+        types.SimpleNamespace(id=2, content=processed, created_at=None, sender_id="1", sender_name="A"),
+    ]
+    history = manager._convert_official_history(items, "qq_official", False, "group", "bot")
+    assert len(history) == 1
+    assert history[0].message_str == "看看 [图片内容: 一只猫]"
+
+    class ImageComponent:
+        async def to_dict(self):
+            return {"type": "image", "url": "/tmp/image.jpg"}
+
+    saved = {}
+
+    class HistoryManager:
+        async def insert(self, **kwargs):
+            saved.update(kwargs)
+
+    event = types.SimpleNamespace(
+        message_obj=types.SimpleNamespace(message=[ImageComponent()], message_id="same-event"),
+        get_platform_name=lambda: "qq_official", get_platform_id=lambda: "qq",
+        is_private_chat=lambda: False, get_group_id=lambda: "group",
+        get_sender_id=lambda: "1", get_sender_name=lambda: "A",
+    )
+    monkeypatch.setattr(plugin.message_cleaner.MessageCleaner, "clean_message", lambda text: text)
+    context = types.SimpleNamespace(message_history_manager=HistoryManager())
+    assert asyncio.run(manager.save_user_message(
+        event, "看看 [图片内容: 一只猫]", context, skip_custom_storage=True
+    ))
+    assert saved["content"]["processed_text"] == "看看 [图片内容: 一只猫]"
+    assert saved["content"]["message"][0]["type"] == "image"
+
+
 # ---------------------------------------------------------------------------
 # 私信
 # ---------------------------------------------------------------------------
