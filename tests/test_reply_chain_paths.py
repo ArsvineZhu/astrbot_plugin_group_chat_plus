@@ -23,6 +23,8 @@ doubles is provided to exercise the pure message-chain logic without
 installing the whole AstrBot runtime.
 """
 
+import asyncio
+from collections import deque
 import importlib.util
 import sys
 import types
@@ -454,6 +456,54 @@ def test_platform_ltm_pure_image_message_still_detected(plugin):
     event = _event(plugin.Image("only.png"))
 
     assert plugin.platform_ltm.PlatformLTMHelper.is_pure_image_message(event)
+
+
+def test_platform_caption_uses_the_current_event_record(plugin):
+    group = types.SimpleNamespace(
+        cfg=lambda _event: {"image_caption": True},
+        raw_records={"group": deque([
+            "[A/12:00:00]: [Image: old image]",
+            "[A/12:00:00]: 看看 [Image: current image]",
+        ])},
+        _record_ids={"group": deque(["old", "current"])},
+    )
+    context = types.SimpleNamespace(
+        get_all_stars=lambda: [types.SimpleNamespace(
+            star_cls=types.SimpleNamespace(group_chat_context=group)
+        )]
+    )
+    event = types.SimpleNamespace(
+        unified_msg_origin="group", get_extra=lambda _key: "current"
+    )
+    found, text = asyncio.run(
+        plugin.platform_ltm.PlatformLTMHelper.extract_image_caption_from_platform(
+            context, event, max_wait=0
+        )
+    )
+    assert found
+    assert text == "看看 [图片内容: current image]"
+
+
+def test_platform_caption_never_uses_another_event(plugin):
+    group = types.SimpleNamespace(
+        cfg=lambda _event: {"image_caption": True},
+        raw_records={"group": deque(["[A/12:00:00]: [Image: other image]"])},
+        _record_ids={"group": deque(["other"])},
+    )
+    context = types.SimpleNamespace(
+        get_all_stars=lambda: [types.SimpleNamespace(
+            star_cls=types.SimpleNamespace(group_chat_context=group)
+        )]
+    )
+    event = types.SimpleNamespace(
+        unified_msg_origin="group", get_extra=lambda _key: "current"
+    )
+    result = asyncio.run(
+        plugin.platform_ltm.PlatformLTMHelper.extract_image_caption_from_platform(
+            context, event, max_wait=0
+        )
+    )
+    assert result == (False, None)
 
 
 # ---------------------------------------------------------------------------

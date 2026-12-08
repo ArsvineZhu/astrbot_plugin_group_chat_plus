@@ -6757,6 +6757,19 @@ class ChatPlus(Star):
                 logger.info("=" * 60)
             return False, None, None, None, None, None, None, False, {}
 
+        if image_urls:
+            has_caption, captioned = await PlatformLTMHelper.extract_image_caption_from_platform(
+                self.context,
+                event,
+                max_wait=self.platform_image_caption_max_wait,
+                retry_interval=self.platform_image_caption_retry_interval,
+                fast_check_count=self.platform_image_caption_fast_check_count,
+            )
+            if not has_caption:
+                captioned = await self._describe_message_images(event)
+            if captioned:
+                processed_message = captioned
+
         # 🆕 提取非图片媒体文件（语音/视频/文件）的路径
         # 路径提取成功后内联注入到 processed_message 的占位标记中
         # 解析成功: [视频]→[视频: /path], [语音]→[语音: /path], [文件:x]→[文件:x, /path]
@@ -9100,7 +9113,6 @@ class ChatPlus(Star):
                 ) = await PlatformLTMHelper.extract_image_caption_from_platform(
                     self.context,
                     event,
-                    original_message_text,
                     max_wait=self.platform_image_caption_max_wait,
                     retry_interval=self.platform_image_caption_retry_interval,
                     fast_check_count=self.platform_image_caption_fast_check_count,
@@ -9112,17 +9124,13 @@ class ChatPlus(Star):
                         event, platform_processed_text
                     )
                 else:
-                    # 🆕 v1.2.0 省钱回退：平台失败，尝试从图片缓存查找已有描述
-                    cache_fallback_text = await self._try_cache_fallback_for_images(
+                    described_text = await self._describe_message_images(
                         event
                     )
-                    if cache_fallback_text:
-                        processed_text = cache_fallback_text
+                    if described_text:
+                        processed_text = described_text
                         success = (
                             True  # 标记图片信息已保留（影响后续 image_retained 判断）
-                        )
-                        logger.info(
-                            f"💰 [省钱回退-等待窗口] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
                         )
                     elif is_pure_image:
                         should_cache = False  # 纯图片且无描述，丢弃
@@ -9659,7 +9667,6 @@ class ChatPlus(Star):
                     ) = await PlatformLTMHelper.extract_image_caption_from_platform(
                         self.context,
                         event,
-                        original_message_text,
                         max_wait=self.platform_image_caption_max_wait,
                         retry_interval=self.platform_image_caption_retry_interval,
                         fast_check_count=self.platform_image_caption_fast_check_count,
@@ -9676,17 +9683,12 @@ class ChatPlus(Star):
                             event, platform_processed_text
                         )
                     else:
-                        # 平台未处理或获取失败
-                        # 🆕 v1.2.0 省钱回退：尝试从图片缓存查找已有描述
-                        cache_fallback_text = await self._try_cache_fallback_for_images(
+                        described_text = await self._describe_message_images(
                             event
                         )
-                        if cache_fallback_text:
-                            processed_text = cache_fallback_text
+                        if described_text:
+                            processed_text = described_text
                             success = True  # 标记图片信息已保留
-                            logger.info(
-                                f"💰 [省钱回退-概率过滤] 从缓存恢复图片描述: {cache_fallback_text[:80]}..."
-                            )
                         elif is_pure_image:
                             # 纯图片消息且平台未处理，丢弃
                             should_cache = False
@@ -14184,66 +14186,29 @@ class ChatPlus(Star):
         except Exception as e:
             logger.warning(f"[图片缓存-平台描述] 保存平台描述到缓存失败: {e}")
 
-    async def _try_cache_fallback_for_images(self, event) -> Optional[str]:
-        """
-        🆕 v1.2.0 省钱回退：平台描述获取失败后，从图片描述缓存中查找已缓存的图片描述
-
-        遍历消息链，对每张图片查询 image_description_cache：
-        - 命中：替换为 [图片内容: 描述]
-        - 未命中：跳过该图片（不占位）
-        - 同时保留消息中的文字部分
-
-        Returns:
-            构建好的带描述文本（至少一张图片命中缓存），或 None（全部未命中/缓存未启用）
-        """
-        if not self.image_description_cache or not self.image_description_cache.enabled:
+    async def _describe_message_images(self, event) -> Optional[str]:
+        """Describe images that the platform group context did not process."""
+        config = self.context.get_config(umo=event.unified_msg_origin)
+        provider_id = self.image_to_text_provider_id or config.get(
+            "provider_ltm_settings", {}
+        ).get("image_caption_provider_id", "")
+        if not provider_id:
             return None
-
-        try:
-            from astrbot.api.message_components import Image, Plain
-
-            if not hasattr(event, "message_obj") or not hasattr(
-                event.message_obj, "message"
-            ):
-                return None
-
-            message_chain = event.message_obj.message
-
-            result_parts = []
-            cache_hit_count = 0
-
-            for component in message_chain:
-                if isinstance(component, Plain):
-                    text = self._coerce_component_text(component.text)
-                    if text:
-                        result_parts.append(text)
-                elif isinstance(component, Image):
-                    try:
-                        image_path = await component.convert_to_file_path()
-                        if image_path:
-                            cached_desc = self.image_description_cache.lookup(
-                                image_path
-                            )
-                            if cached_desc:
-                                result_parts.append(f"[图片内容: {cached_desc}]")
-                                cache_hit_count += 1
-                        # 未命中或无法获取路径：跳过该图片
-                    except Exception:
-                        continue
-
-            if cache_hit_count == 0:
-                return None
-
-            result_text = "".join(result_parts).strip()
-            if not result_text:
-                return None
-
-            logger.info(f"💰 [省钱回退] 从缓存恢复了 {cache_hit_count} 张图片的描述")
-            return result_text
-
-        except Exception as e:
-            logger.warning(f"[省钱回退] 查询图片缓存时发生错误: {e}")
+        message_chain = event.message_obj.message
+        _, _, images = ImageHandler._analyze_message(message_chain, self.max_images_per_message)
+        if not images:
             return None
+        return await ImageHandler._convert_images_to_text(
+            message_chain,
+            self.context,
+            provider_id,
+            self.image_to_text_prompt,
+            images,
+            self.image_to_text_timeout,
+            self.image_description_cache,
+            getattr(event, "session_id", ""),
+            self_id=str(event.get_self_id()),
+        )
 
     async def _check_probability(
         self,
