@@ -571,6 +571,44 @@ def test_group_history_keeps_the_processed_image_description(plugin, monkeypatch
     assert saved["content"]["message"][0]["type"] == "image"
 
 
+@pytest.mark.parametrize("selected", [{"name": "Alice", "prompt": "共享人设"}, None])
+def test_group_reply_uses_the_session_persona(plugin, monkeypatch, selected):
+    provider_pkg = _module("astrbot.core.provider")
+    entities = _module("astrbot.core.provider.entities", ProviderRequest=object)
+    monkeypatch.setitem(sys.modules, provider_pkg.__name__, provider_pkg)
+    monkeypatch.setitem(sys.modules, entities.__name__, entities)
+    reply = _load(
+        monkeypatch, f"{PACKAGE_NAME}.utils.reply_handler", "utils/reply_handler.py",
+        REPO_ROOT / "utils" / "reply_handler.py",
+    )
+
+    class PersonaManager:
+        async def resolve_selected_persona(self, *, umo, platform_name):
+            assert umo == "qq:GroupMessage:g1"
+            assert platform_name == "qq_official"
+            return "Alice" if selected else None, selected, False
+
+    class Event:
+        unified_msg_origin = "qq:GroupMessage:g1"
+        session_id = "g1"
+        extras = {}
+
+        def get_sender_id(self): return "u1"
+        def get_sender_name(self): return "用户"
+        def get_platform_name(self): return "qq_official"
+        def get_message_str(self): return "你好"
+        def set_extra(self, key, value): self.extras[key] = value
+        def request_llm(self, **kwargs): return kwargs
+
+    context = types.SimpleNamespace(
+        persona_manager=PersonaManager(),
+        get_llm_tool_manager=lambda: types.SimpleNamespace(func_list=[]),
+    )
+    event = Event()
+    result = asyncio.run(reply.ReplyHandler.generate_reply(event, context, "你好", ""))
+    assert result["system_prompt"] == (selected["prompt"] if selected else "")
+
+
 # ---------------------------------------------------------------------------
 # 私信
 # ---------------------------------------------------------------------------

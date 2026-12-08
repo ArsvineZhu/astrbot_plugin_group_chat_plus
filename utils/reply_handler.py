@@ -298,20 +298,18 @@ class ReplyHandler:
             except Exception:
                 pass
 
-            # 🔧 修复：直接使用 persona_manager 获取最新人格配置，支持多会话和实时更新
             system_prompt = ""
             begin_dialogs_text = ""
             try:
-                # 直接调用 get_default_persona_v3() 获取最新人格配置
-                # 这样可以确保：1. 每次都获取最新配置 2. 支持不同会话使用不同人格
-                default_persona = await context.persona_manager.get_default_persona_v3(
-                    event.unified_msg_origin
+                _, selected_persona, _ = await context.persona_manager.resolve_selected_persona(
+                    umo=event.unified_msg_origin,
+                    platform_name=event.get_platform_name(),
                 )
-
-                system_prompt = default_persona.get("prompt", "")
+                persona = selected_persona or {}
+                system_prompt = persona.get("prompt", "")
 
                 # 获取begin_dialogs并转换为文本（而不是放在contexts中）
-                begin_dialogs = default_persona.get("_begin_dialogs_processed", [])
+                begin_dialogs = persona.get("_begin_dialogs_processed", [])
                 if begin_dialogs:
                     # 将begin_dialogs转换为文本格式，并入prompt
                     dialog_parts = []
@@ -329,7 +327,7 @@ class ReplyHandler:
 
                 if DEBUG_MODE:
                     logger.info(
-                        f"✅ 已获取当前人格配置（persona_manager），人格名: {default_persona.get('name', 'default')}, 长度: {len(system_prompt)} 字符"
+                        f"✅ 已获取当前人格配置（persona_manager），人格名: {persona.get('name', 'default')}, 长度: {len(system_prompt)} 字符"
                     )
                     if begin_dialogs_text:
                         logger.info(
